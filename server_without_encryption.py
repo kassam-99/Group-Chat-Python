@@ -192,6 +192,15 @@ def broadcast(message: bytes, client: socket.socket) -> None:
 # -----------------------------------------------------------------------
 # Handle users' messages
 
+def _is_leave_command(cmd) -> bool:
+    # Messages arrive as "nick: text". The client only leaves on an exact
+    # "bye" (see the client's `x.lower() == 'bye'`), so match that contract
+    # exactly here. A substring test would disconnect ordinary messages like
+    # "goodbye everyone" while the client's send loop kept running.
+    body = cmd.split(": ", 1)[1] if ": " in cmd else cmd
+    return body.lower() == "bye"
+
+
 def handle_clients_messages(client) -> None:
     nickname_admin = "admin"
     while True:
@@ -209,13 +218,13 @@ def handle_clients_messages(client) -> None:
                             else:
                                 send_frame(client, "[!] Invalid command. Usage: /cmd name".encode("ascii"))
                             break
-                elif "bye" in cmd.lower():
+                elif _is_leave_command(cmd):
                     Remove(client)
                     break
                 else:
                     broadcast(message, client)
 
-            elif "bye" in cmd.lower():
+            elif _is_leave_command(cmd):
                 Remove(client)
                 break
 
@@ -252,12 +261,18 @@ def user_management() -> None:
             admin_login(client, address, nickname)
 
         elif nickname in ban_users:
-            with lock:
-                clients.append(client)
-                nicknames.append(nickname)
-            thread = threading.Thread(target=handle_clients_messages, args=(client,), daemon=True)
-            thread.start()
-            ban_checker(client, address, nickname)
+            # Reject a banned user up front. Adding it to the shared lists or
+            # starting its handler thread first would make it a live, message-
+            # receiving participant for the window before ban_checker removed
+            # it, and expose a soon-to-be-closed socket to concurrent
+            # broadcast() calls.
+            print(f"[!] Warning: a banned user tried to connect to the server - {nickname}")
+            print("[!] Warning: connection from: %s:%d" % (address[0], address[1]))
+            print(f"[!] Removed")
+            try:
+                client.close()
+            except Exception:
+                pass
 
         else:
             with lock:
@@ -365,11 +380,18 @@ def admin_kick(client, name):
             remove_user = None
 
     if remove_user is not None:
+        msg_k = f"[!] Admin removed {name}"
+        # Notify the victim on its own socket BEFORE closing it. Once popped
+        # from `clients`, broadcast() can no longer reach it, so this direct
+        # send is what makes the client's "you were kicked" handler fire.
+        try:
+            send_frame(remove_user, msg_k.encode("ascii"))
+        except Exception:
+            pass
         try:
             remove_user.close()
         except Exception:
             pass
-        msg_k = f"[!] Admin removed {name}"
         send_frame(client, f"[!] You removed {name}".encode("ascii"))
         print(msg_k)
         broadcast(msg_k.encode("ascii"), client)
