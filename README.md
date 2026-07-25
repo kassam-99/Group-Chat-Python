@@ -14,6 +14,48 @@ unban, inspect users). Two variants are provided:
 Messages use a simple length-prefixed framing protocol (4-byte big-endian
 length header + payload) so they survive TCP's lack of message boundaries.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        C1["Client"]
+        C2["Client"]
+        ADM["Admin client"]
+    end
+
+    subgraph ServerProcess["Central TCP server (single process)"]
+        direction TB
+        ACC["accept() loop<br/>user_management()"]
+        T1["Handler thread"]
+        T2["Handler thread"]
+        T3["Handler thread"]
+        BR{{"broadcast()"}}
+        ACC -->|"one handler thread per client"| T1
+        ACC --> T2
+        ACC --> T3
+        T1 --> BR
+        T2 --> BR
+        T3 --> BR
+    end
+
+    C1 <-->|"length-prefixed frames"| ACC
+    C2 <--> ACC
+    ADM <-->|"admin: /kick /ban /unban /info /show"| ACC
+    BR -.->|"relay to all other clients"| C1
+    BR -.-> C2
+    BR -.-> ADM
+
+    NOTE>"Two variants, same protocol:<br/>plaintext OR Fernet-encrypted frames"]
+    ServerProcess -.- NOTE
+```
+
+Each client keeps two threads of its own (one reading from the socket, one
+reading your keyboard). On the server, every accepted connection gets its own
+handler thread; a shared lock guards the client/nickname lists and a separate
+send lock keeps length-prefixed frames from different threads from
+interleaving on the wire.
+
 ## Requirements
 
 - Python 3.8+
@@ -51,6 +93,17 @@ message and press Enter to send. Type `bye` to leave.
 
 To join as the moderator, use the nickname `admin`; you will be prompted for
 the admin password (default `adminpass`, see configuration below).
+
+## Screenshots
+
+<!--
+Drop terminal screenshots into docs/screenshots/ and reference them here,
+for example:
+
+![Server startup](docs/screenshots/server.png)
+![Two clients chatting](docs/screenshots/chat.png)
+![Admin kicking a user](docs/screenshots/admin.png)
+-->
 
 ## Configuration
 
