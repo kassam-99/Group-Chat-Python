@@ -1,0 +1,3 @@
+# Only required for the *_with_encryption.py variants.
+# The *_without_encryption.py variants are pure standard library.
+cryptography>=3.4

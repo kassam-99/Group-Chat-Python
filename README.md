@@ -1,42 +1,103 @@
-# Group Chat Room README
-This is a group chat room that allows multiple users to connect and chat with each other in real-time. The chat room has an admin who has the authority to perform certain actions like kicking users out of the chat room or banning them.
+# Group Chat (Python)
 
- 
-# Getting Started
-To get started with the chat room, you need to follow these steps:
+A small terminal-based group chat room. A central server relays messages
+between multiple connected clients in real time over TCP sockets, using one
+handler thread per client. An "admin" user can moderate the room (kick, ban,
+unban, inspect users). Two variants are provided:
 
-- Enter the IP address and port number of the server to connect to it.
+- **Plaintext** (`*_without_encryption.py`) — pure Python standard library,
+  no dependencies.
+- **Encrypted** (`*_with_encryption.py`) — same protocol but every message is
+  wrapped with [Fernet](https://cryptography.io/en/latest/fernet/) symmetric
+  encryption. Requires the `cryptography` package.
 
-- Enter a username to identify yourself in the chat room. If you are the admin, then use "admin" as the username.
+Messages use a simple length-prefixed framing protocol (4-byte big-endian
+length header + payload) so they survive TCP's lack of message boundaries.
 
-- Enter the password "adminpass" to access admin features.
+## Requirements
 
-- Once connected, the server will provide you with an IP address and port number that you can share with other users to connect to the same chat room.
+- Python 3.8+
+- For the encrypted variant only: `pip install -r requirements.txt`
+  (installs `cryptography`). The plaintext variant needs nothing beyond the
+  standard library.
 
+## Running
 
-# Commands
-There are several commands available that you can use to perform certain actions. Here is a list of all available commands:
+Start the server first, then one or more clients. Pick a matching pair —
+plaintext client with plaintext server, or encrypted client with encrypted
+server.
 
-- `/help admin` - Provides information on available commands.
+**Server:**
 
-- `/kick name` - Kicks a user out of the chat room. Replace "name" with the username of the user you want to kick out.
+```bash
+python3 server_without_encryption.py
+# or
+python3 server_with_encryption.py
+```
 
-- `/ban name` - Bans a user from the chat room. Replace "name" with the username of the user you want to ban. TO unban user type `/unban banned_user_name`
+The server prints its hostname, IP and port on startup. Share that IP and
+port with the clients.
 
-- `/info user` - Provides information on a specific user. Replace "user" with the username of the user you want to get information on.
+**Client:**
 
-- `/info users` - Provides information on all users currently in the chat room.
+```bash
+python3 client_without_encryption.py
+# or
+python3 client_with_encryption.py
+```
 
-- `/info server` - Provides information on the server and chat room.
+You will be prompted for a nickname, then the server IP and port. Type a
+message and press Enter to send. Type `bye` to leave.
 
-- `/show user` - Shows the messages of a specific user. Replace "user" with the username of the user you want to see messages from.
+To join as the moderator, use the nickname `admin`; you will be prompted for
+the admin password (default `adminpass`, see configuration below).
 
-- `/show users` - Shows the messages of all users currently in the chat room.
+## Configuration
 
+All settings are optional environment variables:
 
-# Usage
-To use a command, type it in the chat room followed by any necessary parameters. For example, to kick a user out of the chat room, type "/kick username" in the chat room.
+| Variable         | Applies to        | Default                         | Purpose                                              |
+|------------------|-------------------|---------------------------------|------------------------------------------------------|
+| `CHAT_HOST`      | server + client   | server: `""` (all interfaces)   | Bind/connect address. Set to `127.0.0.1` for local only. |
+| `CHAT_PORT`      | server + client   | server: first free port ≥ 8000  | Fixed port instead of auto-select / prompt.          |
+| `ADMIN_PASSWORD` | server            | `adminpass`                     | Admin login password.                                |
+| `CHAT_KEY`       | encrypted server + client | built-in demo key       | Fernet key. Must be identical on both ends.          |
 
-If you are the admin, you can use all the commands.
+Example (fixed port, local only):
 
-Note: This chat room is intended for respectful communication only. Any inappropriate behavior or language may result in being kicked out or banned from the chat room.
+```bash
+CHAT_HOST=127.0.0.1 CHAT_PORT=9000 python3 server_without_encryption.py
+CHAT_HOST=127.0.0.1 CHAT_PORT=9000 python3 client_without_encryption.py
+```
+
+Generate a real Fernet key for the encrypted variant:
+
+```bash
+python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Set the result as `CHAT_KEY` on both the server and every client.
+
+## Admin commands
+
+Once logged in as `admin`, send these as chat messages:
+
+- `/help admin` — list available commands
+- `/kick <name>` — remove a user
+- `/ban <name>` — ban a user (also kicks them)
+- `/unban <name>` — lift a ban (encrypted variant only)
+- `/info <name>` / `/info users` / `/info server` — connection info
+- `/show users` — list active and banned users
+
+## Known limitations
+
+- **The encryption is a demo.** The default Fernet key is committed to this
+  repo, so it only obfuscates traffic. Set your own `CHAT_KEY` (and keep it
+  secret) for any real use. There is no TLS and no per-client key exchange.
+- The admin password is a plaintext shared secret with no rate limiting.
+- Nicknames are not enforced to be unique; duplicate nicknames can confuse
+  the admin `/kick`, `/ban` and `/info` lookups (first match wins).
+- No message history or persistence — messages exist only while relayed.
+- Quitting a client with `bye`/Ctrl-C stops its threads, but the process may
+  not exit until the blocking `input()` prompt is interrupted.
+- ASCII-only messages.

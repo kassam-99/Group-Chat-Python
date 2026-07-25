@@ -1,17 +1,22 @@
-# Imported Libraries
+# Group Chat - Server (Fernet encryption)
+# Requires: cryptography  (see requirements.txt)
+
 import socket
 import threading
+import os
 from cryptography.fernet import Fernet
-            
-        
-        
-#-----------------------------------------------------------------------  
-        
-# Default Lists        
-  
-clients = []
-nicknames = []
-ban_users = []
+
+# -----------------------------------------------------------------------
+# Shared state
+
+clients = []       # list of connected client sockets
+nicknames = []     # parallel list of nicknames (same index as clients)
+ban_users = []     # banned nicknames
+admins = set()     # sockets that have authenticated as admin
+
+lock = threading.Lock()       # protects the shared lists above
+send_lock = threading.Lock()  # serializes writes so frames never interleave
+
 commands = ["/help", "/kick", "/ban", "/info", "/show", "/unban"]
 cmd_command = """
 *--------------------------------------------------------------------*
@@ -41,491 +46,424 @@ How to use commands:
 /show users
 """
 
-        
-        
-#-----------------------------------------------------------------------  
-        
-# Setup a connection     
 
-server_ip = ""
+# -----------------------------------------------------------------------
+# Cryptography: Encryption and Decryption
+#
+# NOTE: this is a shared symmetric key. Client and server must use the SAME
+# key. The default below is a demo key committed to the repo, so it provides
+# obfuscation, NOT real confidentiality. Set CHAT_KEY on BOTH ends (generate
+# one with `Fernet.generate_key()`) for anything beyond a local demo.
+
+key = os.environ.get("CHAT_KEY", "rghg-eJVDepY3cZouOh0SWtHO8jeF1Kuq4ogA3hyfo7=").encode("ascii")
+fernet = Fernet(key)
+
+
+# -----------------------------------------------------------------------
+# Framing helpers
+#
+# TCP is a byte stream with no message boundaries, so every message is
+# length-prefixed with a 4-byte big-endian header. This prevents partial
+# reads and merged messages from a naive recv(1024).
+
+def _recv_exactly(sock, num_bytes):
+    data = bytearray()
+    while len(data) < num_bytes:
+        chunk = sock.recv(num_bytes - len(data))
+        if not chunk:
+            raise ConnectionError("Connection closed by peer")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def recv_frame(sock):
+    header = _recv_exactly(sock, 4)
+    length = int.from_bytes(header, "big")
+    return _recv_exactly(sock, length)
+
+
+def _send_frame_raw(sock, payload):
+    frame = len(payload).to_bytes(4, "big") + payload
+    with send_lock:
+        sock.sendall(frame)
+
+
+def send_msg_client(client, message):
+    """Encrypt and send a single message (str) to one client."""
+    _send_frame_raw(client, fernet.encrypt(message.encode("ascii")))
+
+
+def recv_msg(sock):
+    """Receive and decrypt one message, returning a str."""
+    return fernet.decrypt(recv_frame(sock)).decode("ascii")
+
+
+# -----------------------------------------------------------------------
+# Setup a connection
+
+server_ip = os.environ.get("CHAT_HOST", "")
+
 
 def check_for_port(p1, p2):
-    for port in range(p1, p2+1):
-        socket_port = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        socket_port.settimeout(1)
-        available_port = socket_port.connect_ex(('localhost', port))
-        if available_port != 0:
+    for port in range(p1, p2 + 1):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.settimeout(1)
+        try:
+            result = probe.connect_ex(('localhost', port))
+        finally:
+            probe.close()
+        if result != 0:
             return port
-        socket_port.close()
-        
     raise Exception("[!] Couldn't find open port")
 
 
-server_port = check_for_port(8000, 65535)
+_env_port = os.environ.get("CHAT_PORT")
+server_port = int(_env_port) if _env_port else check_for_port(8000, 65535)
 
 
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind((server_ip, server_port))
 server.listen()
 
 
-
-if len(server_ip) >=1:
+if len(server_ip) >= 1:
     xserver = f"[*] Server is running!, listening on, {server_ip}:{server_port}"
 else:
     server_ip = socket.gethostbyname(socket.gethostname())
     xserver = f"[*] Server is running!, listening on, {server_ip}:{server_port}"
-            
-        
-        
-#-----------------------------------------------------------------------  
-        
-# Server details       
-     
+
+
+# -----------------------------------------------------------------------
+# Server details
+
+host_name = ""
+host_ip = ""
+server_info = ""
+
+
 def server_details():
     global host_name, host_ip, server_info
     try:
         host_name = socket.gethostname()
-        x = socket.gethostbyname(host_name)
-        x = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        x.connect(('10.0.0.0', 0)) 
-        """
-        x.connect(('10.0.0.0', 0)) 
-        This line connects the x socket object to the IP address '10.0.0.0'
-        on port 0. This is a dummy connection that is used to determine
-        the local IP address of the machine.
-        """
-        
-        host_ip =  x.getsockname()[0]
-        """
-        host_ip =  x.getsockname()[0]
-        This line uses the getsockname function of the x socket object
-        to get the local IP address of the machine and store it in the
-        host_ip variable
-        """
-        server_info =  f"""--------------------------------------------------------------------
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(('10.255.255.255', 1))
+        host_ip = probe.getsockname()[0]
+        probe.close()
+        server_info = f"""--------------------------------------------------------------------
 {xserver}
-[-] Hostname: {host_name} 
-[-] IP: {host_ip}       
+[-] Hostname: {host_name}
+[-] IP: {host_ip}
 [-] Port: {server_port}
 [-] Share IP and port with the client
--------------------------------------------------------------------- """   
+-------------------------------------------------------------------- """
         print(server_info)
-        
-    except:
+    except Exception:
         print("[*] Unable to get Hostname and IP")
-        
-  
-        
-#----------------------------------------------------------------------- 
-
-# Cryptography: Encryption and Decryption
-
-key = b'rghg-eJVDepY3cZouOh0SWtHO8jeF1Kuq4ogA3hyfo7='
-fernet = Fernet(key)
 
 
+# -----------------------------------------------------------------------
+# Disconnect users
 
-#-----------------------------------------------------------------------         
-# Disconnect users     
-        
 def Remove(client):
-    while True:
+    with lock:
         if client in clients:
-            user = clients.index(client)
-            """
-            This line retrieves the index of the client socket object
-            in the users list and stores it in the user variable.
-            """
-            nickname = nicknames[user]
-            """
-            These lines retrieve the nickname associated with the client
-            socket connection.
-            """
-            clients.remove(client)
-            client.close()
-            nicknames.remove(nickname)
-            """
-            This line closes the client connection.
-            Remove it from the nicknames list.
-            """
-            broadcast(f"[!] {nickname} left", client)
-            print(f"[!] {nickname} left the group! ")
-            """ 
-            This line broadcasts a message to all other connected clients
-            that the nickname associated with the client socket connection
-            has left the chat.
-            """
-        elif client in nicknames:
-            user = clients[nicknames.index(client)]
-            send_msg_client(user, "bye")
-            clients.remove(user)
-            user.close()
-            nicknames.remove(client)
-            broadcast(f"[!] Admin removed {client}", user)
-            print(f"[!] Admin removed {client}")
-            
-            
-            
-       
-        
-        
-#-----------------------------------------------------------------------         
-       
-# Broadcasting messages  
-    
+            idx = clients.index(client)
+            nickname = nicknames[idx]
+            clients.pop(idx)
+            nicknames.pop(idx)
+            admins.discard(client)
+        else:
+            nickname = None
+
+    try:
+        client.close()
+    except Exception:
+        pass
+
+    if nickname is not None:
+        broadcast(f"[!] {nickname} left", client)
+        print(f"[!] {nickname} left the group! ")
+
+
+# -----------------------------------------------------------------------
+# Broadcasting messages
+
 def broadcast(message: str, client: socket.socket):
-    for client_conn in clients:
-        if client_conn != client:
-            try:
-                encrypted_message = fernet.encrypt(message.encode("ascii"))
-                client_conn.send(encrypted_message)
-                
-            except Exception or BrokenPipeError as e:
-                print(f"Error broadcasting message: {e}")
-                Remove(client_conn)
-        
-        
-        
-#-----------------------------------------------------------------------  
-        
-# Handle users' messages       
-        
+    with lock:
+        recipients = [c for c in clients if c != client]
+    for client_conn in recipients:
+        try:
+            send_msg_client(client_conn, message)
+        except Exception as e:
+            print(f"Error broadcasting message: {e}")
+            Remove(client_conn)
+
+
+# -----------------------------------------------------------------------
+# Handle users' messages
+
 def handle_clients_messages(client):
+    nickname_admin = "admin"
     while True:
         try:
-            cmd = close_conn = message = fernet.decrypt(client.recv(1024)).decode("ascii")
-            
-            nickname_admin = "admin"
-            
-            if nickname_admin in cmd:
-                
-            
-                if cmd[len(nickname_admin)+2:].startswith("/"):
+            message = recv_msg(client)
+            cmd = message
+
+            if nickname_admin in cmd and client in admins:
+                if cmd[len(nickname_admin) + 2:].startswith("/"):
                     for command in commands:
-                        if cmd[len(nickname_admin)+2:].startswith(command):
+                        if cmd[len(nickname_admin) + 2:].startswith(command):
                             cmd_admin = cmd.split()
-                            x = cmd_admin[1]
-                            y = cmd_admin[2]
-                            admin(client, x, y)
-                            
-    
+                            if len(cmd_admin) >= 3:
+                                admin(client, cmd_admin[1], cmd_admin[2])
+                            else:
+                                send_msg_client(client, "[!] Invalid command. Usage: /cmd name")
+                            break
                 elif "bye" in cmd.lower():
                     Remove(client)
-            
+                    break
                 else:
                     broadcast(message, client)
-                    
 
-            
-            elif "bye" in close_conn.lower():
+            elif "bye" in cmd.lower():
                 Remove(client)
-                
-            
+                break
+
             else:
                 broadcast(message, client)
-            "Send a message to all the clients"
-            
-            
-        except Exception or KeyboardInterrupt as e:
+
+        except (Exception, KeyboardInterrupt) as e:
             print(f"Error from handle_clients_messages: {e}")
             Remove(client)
-    """  
-    Overall, this function handles received messages from the client
-    and broadcasts them to all other clients until the client disconnects
-    or an exception is raised. If an exception is raised, it removes
-    the client from the users list, closes the connection, and broadcasts
-    a message to all other clients that the associated nickname has
-    left the chat.
-    """
-         
-         
-         
-#-----------------------------------------------------------------------  
-        
-# Handle users' connections     
-    
-def user_management():
-    
-    while True:
+            break
 
-        
+
+# -----------------------------------------------------------------------
+# Handle users' connections
+
+def user_management():
+    while True:
         client, address = server.accept()
         print("[$] Accepted connection from: %s:%d" % (address[0], address[1]))
-        """
-        This line waits for an incoming client connection, accepts it, and returns
-        a new socket object client and the address of the client as a tuple address.
-        """
-        
-        
-        send_msg_client(client, "NICK")
-        nickname = fernet.decrypt(client.recv(1024)).decode("ascii")
-        
-        
-        
 
-            
-        """ 
-        These lines send the NICK command to the newly connected client and waits
-        for the client to send back a nickname, which is then stored in the nickname
-        variable.
-        """
-        
-        
-        """
-        Check for admin
-        """
+        try:
+            send_msg_client(client, "NICK")
+            nickname = recv_msg(client)
+        except Exception as e:
+            print(f"[!] Handshake failed with {address[0]}:{address[1]}: {e}")
+            try:
+                client.close()
+            except Exception:
+                pass
+            continue
+
+        # Check for admin
         if nickname.lower() == "admin":
             admin_login(client, address, nickname)
-        
+
         elif nickname in ban_users:
-            clients.append(client)
-            nicknames.append(nickname)
-            thread = threading.Thread(target=handle_clients_messages, args=(client,))
-            thread.start()
-            ban_checker(address, nickname)         
-            
-        
-        else:
-            
-            """ 
-            These lines add the nickname to the nicknames list and add the client socket
-            object to the clients list.
-            """
-            clients.append(client)
-            nicknames.append(nickname)
-            
-            
-            print("[-] Nickname of the user %s:%d" % (address[0], address[1]), f"is {nickname}") 
-            broadcast(f"[$] {nickname} has joined the group", client)
-            send_msg_client(client, "[$] Connected to the server ")
-            thread = threading.Thread(target=handle_clients_messages, args=(client,))
+            with lock:
+                clients.append(client)
+                nicknames.append(nickname)
+            thread = threading.Thread(target=handle_clients_messages, args=(client,), daemon=True)
             thread.start()
             ban_checker(address, nickname)
-            
-        
-         
-         
-#-----------------------------------------------------------------------  
-        
-# Handle Admin login
-        
-def admin_login(client, address, nickname):
-        
-        # prompt admin for password
-        send_msg_client(client, 'PASS')
-        password = fernet.decrypt(client.recv(1024)).decode("ascii")
 
-        # check if password matches
-        if password == "adminpass":
-            clients.append(client)
-            nicknames.append(nickname)
+        else:
+            with lock:
+                clients.append(client)
+                nicknames.append(nickname)
             print("[-] Nickname of the user %s:%d" % (address[0], address[1]), f"is {nickname}")
             broadcast(f"[$] {nickname} has joined the group", client)
             send_msg_client(client, "[$] Connected to the server ")
-            send_msg_client(client, cmd_command)
-            thread = threading.Thread(target=handle_clients_messages, args=(client,))
+            thread = threading.Thread(target=handle_clients_messages, args=(client,), daemon=True)
             thread.start()
-        
+            ban_checker(address, nickname)
 
-        else:
-            # refuse connection
-            print(f"[!] Warning: Connection refused for {address[0]}:{address[1]} due to wrong password.")
-            print(f"[!] Warning: Someone attemped to login as admin")
-            send_msg_client(client, "[!] Connection refused: Wrong password")
+
+# -----------------------------------------------------------------------
+# Handle Admin login
+
+def admin_login(client, address, nickname):
+    try:
+        send_msg_client(client, 'PASS')
+        password = recv_msg(client)
+    except Exception as e:
+        print(f"[!] Admin handshake failed: {e}")
+        try:
             client.close()
-            
-            
-     
-         
-       
-#-----------------------------------------------------------------------  
+        except Exception:
+            pass
+        return
 
+    admin_password = os.environ.get("ADMIN_PASSWORD", "adminpass")
+
+    if password == admin_password:
+        with lock:
+            clients.append(client)
+            nicknames.append(nickname)
+            admins.add(client)
+        print("[-] Nickname of the user %s:%d" % (address[0], address[1]), f"is {nickname}")
+        send_msg_client(client, "OK")
+        broadcast(f"[$] {nickname} has joined the group", client)
+        send_msg_client(client, "[$] Connected to the server ")
+        send_msg_client(client, cmd_command)
+        thread = threading.Thread(target=handle_clients_messages, args=(client,), daemon=True)
+        thread.start()
+    else:
+        print(f"[!] Warning: Connection refused for {address[0]}:{address[1]} due to wrong password.")
+        print(f"[!] Warning: Someone attempted to login as admin")
+        try:
+            send_msg_client(client, "REFUSE")
+        except Exception:
+            pass
+        client.close()
+
+
+# -----------------------------------------------------------------------
 # Admin commands
 
-def admin(client, message_cmd, name):# ["/help", "/kick", "/ban", "/info", "/show"]
-
+def admin(client, message_cmd, name):
     for command in commands:
         if message_cmd == command:
-            
             if message_cmd == "/help" and name.lower() == "admin":
                 send_msg_client(client, cmd_command)
-               
-                
             elif message_cmd == "/kick":
                 admin_kick(client, name)
-                
-                
             elif message_cmd == "/info":
                 admin_info(client, name)
-            
-            
             elif message_cmd == "/ban":
-                admin_ban(client, name) 
-                
-                
+                admin_ban(client, name)
             elif message_cmd == "/unban":
                 admin_unban(client, name)
-            
-            
             elif message_cmd == "/show":
                 admin_show(client, name)
-            
-         
-         
-#-----------------------------------------------------------------------   
-  
+
+
+# -----------------------------------------------------------------------
 # Information of user
 
 def admin_info(client, name_info):
-    
     if name_info.lower() == "server":
         send_msg_client(client, server_info)
-    
-    
     elif name_info in nicknames:
-        info_user = clients[nicknames.index(name_info)]
-        inf_msg = f"[-] Info of {name_info}\n{info_user}"
-        send_msg_client(client, inf_msg)
-        
-        
+        with lock:
+            info_user = clients[nicknames.index(name_info)] if name_info in nicknames else None
+        send_msg_client(client, f"[-] Info of {name_info}\n{info_user}")
     elif name_info.lower() == "users":
-        for i in nicknames:
-            info_user = clients[nicknames.index(i)]
-            inf_msg = f"[-] Info of {i}\n{info_user}\n"
-            send_msg_client(client, inf_msg)
-            
-    
+        with lock:
+            pairs = list(zip(nicknames, clients))
+        for name, info_user in pairs:
+            send_msg_client(client, f"[-] Info of {name}\n{info_user}\n")
     else:
-        msg_error = f"[!] User not found. {name_info}"
-        send_msg_client(client, msg_error)   
+        send_msg_client(client, f"[!] User not found. {name_info}")
 
 
-#-----------------------------------------------------------------------
-
+# -----------------------------------------------------------------------
 # Kick user
 
 def admin_kick(client, name):
-    if name in nicknames:
-        remove_user = clients[nicknames.index(name)]
-        clients.remove(remove_user)
-        remove_user.close()
-        nicknames.remove(name)
-        msg_a = f"[!] You removed {name}"
+    with lock:
+        if name in nicknames:
+            idx = nicknames.index(name)
+            remove_user = clients.pop(idx)
+            nicknames.pop(idx)
+            admins.discard(remove_user)
+        else:
+            remove_user = None
+
+    if remove_user is not None:
+        try:
+            remove_user.close()
+        except Exception:
+            pass
         msg_k = f"[!] Admin removed {name}"
-        send_msg_client(client, msg_a)
+        send_msg_client(client, f"[!] You removed {name}")
         print(msg_k)
         broadcast(msg_k, client)
-                
-                    
     else:
-        else_msg = f"[!] User not found: {name}"
-        send_msg_client(client, else_msg)
-  
-    
-    
-#-----------------------------------------------------------------------
+        send_msg_client(client, f"[!] User not found: {name}")
 
+
+# -----------------------------------------------------------------------
 # Ban user
 
 def admin_ban(client, name):
-    msg_a = f"[!] You banned {name}"
-    msg_b = f"[!] Admin banned {name}"
-    msg_n = f"[!] {name} not found"
-    msg_u = f"[!] {name} already banned"
-    
     if name in ban_users:
-        send_msg_client(client, msg_u)
-    
-    elif name not in ban_users:
+        send_msg_client(client, f"[!] {name} already banned")
+        return
+
+    with lock:
         ban_users.append(name)
-        admin_kick(client, name)
-        send_msg_client(client, msg_a)
-        print(msg_b)
-        broadcast(msg_b, client)
-             
-                
-    else:
-        send_msg_client(client, msg_n)
-    
-  
-    
+    admin_kick(client, name)
+    send_msg_client(client, f"[!] You banned {name}")
+    print(f"[!] Admin banned {name}")
+    broadcast(f"[!] Admin banned {name}", client)
 
-#-----------------------------------------------------------------------
 
+# -----------------------------------------------------------------------
 # Unban user
 
 def admin_unban(client, name):
-    msg_a = f"[!] You unbanned {name}"
-    msg_b = f"[!] Admin unbanned {name}"
-    msg_n = f"[!] {name} not found"
-    
-    if name in ban_users:
-        ban_users.remove(name)
-        send_msg_client(client, msg_a)
-        broadcast(msg_b, client)
-                
+    with lock:
+        was_banned = name in ban_users
+        if was_banned:
+            ban_users.remove(name)
+    if was_banned:
+        send_msg_client(client, f"[!] You unbanned {name}")
+        broadcast(f"[!] Admin unbanned {name}", client)
     else:
-        send_msg_client(client, msg_n)
-    
-  
-    
-    
-#-----------------------------------------------------------------------    
+        send_msg_client(client, f"[!] {name} not found")
 
+
+# -----------------------------------------------------------------------
 # View the status of a user
 
 def admin_show(client, name):
     if name == "users":
-        msg_show = f"[-] Available users: \n"
-        send_msg_client(client, msg_show)
-        for i in nicknames:
-            msg_active = f"-> {i} : Active\n"
-            send_msg_client(client, msg_active)
-        for i in ban_users:
-            msg_ban = f"-> {i} : Banned\n"
-            send_msg_client(client, msg_ban)
-            
+        send_msg_client(client, "[-] Available users: \n")
+        with lock:
+            active = list(nicknames)
+            banned = list(ban_users)
+        for i in active:
+            send_msg_client(client, f"-> {i} : Active\n")
+        for i in banned:
+            send_msg_client(client, f"-> {i} : Banned\n")
     elif name in nicknames:
-        msg_user = f"[-] User is active"
-        send_msg_client(client, msg_user)
-        
-  
-    
-    
-#----------------------------------------------------------------------- 
+        send_msg_client(client, "[-] User is active")
 
+
+# -----------------------------------------------------------------------
 # Check if the user is banned or not
 
 def ban_checker(address, name):
-    for i in ban_users:
-        if i == name:
-            remove_user = clients[nicknames.index(name)]
-            clients.remove(remove_user)
-            remove_user.close()
-            nicknames.remove(name)
-            print(f"[!] Warining a banned user tried to connect to the server - {name}")
-            print("[!] Warining  connection from: %s:%d" % (address[0], address[1]))
-            print(f"[!] Removed")
+    if name in ban_users:
+        with lock:
+            if name in nicknames:
+                idx = nicknames.index(name)
+                remove_user = clients.pop(idx)
+                nicknames.pop(idx)
+                admins.discard(remove_user)
+            else:
+                remove_user = None
+        if remove_user is not None:
+            try:
+                remove_user.close()
+            except Exception:
+                pass
+        print(f"[!] Warning: a banned user tried to connect to the server - {name}")
+        print("[!] Warning: connection from: %s:%d" % (address[0], address[1]))
+        print(f"[!] Removed")
 
 
-    
-#----------------------------------------------------------------------- 
+# -----------------------------------------------------------------------
 
-# Send a message for a single user  
-    
-def send_msg_client(client, message):
-    encrypted_message = fernet.encrypt(message.encode("ascii"))
-    client.send(encrypted_message)
-                
-#-----------------------------------------------------------------------              
-                
-                
-server_details()
-user_management()
-
-
-
-
-
-
+if __name__ == "__main__":
+    server_details()
+    try:
+        user_management()
+    except KeyboardInterrupt:
+        print("\n[*] Server shutting down")
+    finally:
+        server.close()

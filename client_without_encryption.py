@@ -1,157 +1,164 @@
+# Group Chat - Client (no encryption)
+# Standard library only.
+
 import socket
 import threading
 import sys
+import os
+
+# -----------------------------------------------------------------------
+# Framing helpers: TCP has no message boundaries, so every message is
+# length-prefixed with a 4-byte big-endian header (must match the server).
+
+send_lock = threading.Lock()
+
+
+def _recv_exactly(sock, num_bytes):
+    data = bytearray()
+    while len(data) < num_bytes:
+        chunk = sock.recv(num_bytes - len(data))
+        if not chunk:
+            raise ConnectionError("Connection closed by server")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def recv_frame(sock):
+    header = _recv_exactly(sock, 4)
+    length = int.from_bytes(header, "big")
+    return _recv_exactly(sock, length)
+
+
+def send_frame(sock, payload):
+    """Send a length-prefixed message. `payload` must be bytes."""
+    frame = len(payload).to_bytes(4, "big") + payload
+    with send_lock:
+        sock.sendall(frame)
+
+
+# -----------------------------------------------------------------------
+# Connection details (CHAT_HOST / CHAT_PORT env vars override the prompts)
 
 nickname = input("[*] Enter your nickname: ")
 
+password = None
 if nickname.lower() == "admin":
     password = input("[*] Enter admin password: ")
-    
-server_ip = input("[*] Enter IP address of the server: ")
 
-server_port = int(input("[*] Enter port of the server: "))
-
-
-
+server_ip = os.environ.get("CHAT_HOST") or input("[*] Enter IP address of the server: ")
+server_port = int(os.environ.get("CHAT_PORT") or input("[*] Enter port of the server: "))
 
 
 client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    
-
-    
 try:
     client.connect((server_ip, server_port))
 except Exception as e:
-    print(f"[!] Unable to connecet to the server: {e}")
-   
-        
-        
-#-----------------------------------------------------------------------  
-        
-        
-    
+    print(f"[!] Unable to connect to the server: {e}")
+    sys.exit(1)
+
+
+# -----------------------------------------------------------------------
+
 def get_Host_name_IP():
     try:
-        # Importing socket library
-        # Function to display hostname and
-        # IP address "Support windows and linux"
         host_name = socket.gethostname()
-        x = socket.gethostbyname(host_name)
-        x = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        x.connect(('10.0.0.0', 0))
-        host_ip = x.getsockname()[0]
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(('10.255.255.255', 1))
+        host_ip = probe.getsockname()[0]
+        probe.close()
         print("[-] Hostname:", host_name)
         print("[-] IP:", host_ip)
-
-        
-    except Exception or KeyboardInterrupt as e:
+    except Exception as e:
         print(f"[!] Unable to get Hostname and IP: {e}")
-        close_connection()
-   
-        
-        
-#-----------------------------------------------------------------------  
-        
-        
-    
+
+
+# -----------------------------------------------------------------------
+
 def handle_rece_msg(client: socket.socket):
-
-    
     while True:
-
         try:
-            message = client.recv(1024).decode("ascii")
-            
+            message = recv_frame(client).decode("ascii")
+
             if message == "NICK":
-                client.send(nickname.encode("ascii"))
-                admin_message = client.recv(1024).decode("ascii")
-                
+                send_frame(client, nickname.encode("ascii"))
+                admin_message = recv_frame(client).decode("ascii")
+
                 if admin_message == 'PASS':
-                    client.send(password.encode("ascii"))
-                    
-                    if client.recv(1024).decode("ascii") == "REFUSE":
+                    send_frame(client, (password or "").encode("ascii"))
+                    if recv_frame(client).decode("ascii") == "REFUSE":
                         print("[!] Connection Refused!: Wrong Password")
                         close_connection()
-                        
+                        break
+                elif admin_message:
+                    print(admin_message)
+
             elif message == f"[!] Admin removed {nickname}":
+                print(message)
                 close_connection()
                 break
-                    
+
             else:
                 print(message)
 
-        except Exception or KeyboardInterrupt as e:
-            print("[!] Error in handle_rece_msg: function")
+        except (Exception, KeyboardInterrupt) as e:
             print(f"[!] Error handling message from server: {e}")
-            close_connection() 
-   
-        
-        
-#-----------------------------------------------------------------------  
-        
-        
-    
+            close_connection()
+            break
+
+
+# -----------------------------------------------------------------------
+
 def handle_sent_msg(client: socket.socket):
     while True:
         try:
             x = input("")
             message = f'{nickname}: {x}'
-            
-            
+
             if x.lower() == "bye":
-                client.send(message.encode("ascii"))
+                send_frame(client, message.encode("ascii"))
                 client.close()
                 sys.exit("Bye")
-
             else:
-                client.send(message.encode("ascii"))
+                send_frame(client, message.encode("ascii"))
 
-        except Exception or KeyboardInterrupt as e:
-            print("[!] Error in handle_sent_msg: function")
-            print(f"[!] Error handling message from server: {e}")
+        except (Exception, KeyboardInterrupt) as e:
+            print(f"[!] Error sending message: {e}")
             close_connection()
+            break
 
 
-
-#----------------------------------------------------------------------- 
-
-
+# -----------------------------------------------------------------------
 
 def close_connection():
-    msg = f'{nickname}: bye'
-    client.send(msg.encode("ascii"))
-    client.close()
-    sys.exit("Bye")
- 
-        
-        
-#-----------------------------------------------------------------------  
-        
-        
-    
-def client_thread():
-        send = threading.Thread(target=handle_sent_msg, args=(client,))
-        rece = threading.Thread(target=handle_rece_msg, args=(client,))
-        send.start()
-        rece.start()
-        send.join()
-        rece.join()
-   
-        
-        
-#-----------------------------------------------------------------------  
-        
-        
-     
-while True:
     try:
-        
+        send_frame(client, f'{nickname}: bye'.encode("ascii"))
+    except Exception:
+        pass
+    try:
+        client.close()
+    except Exception:
+        pass
+    sys.exit("Bye")
+
+
+# -----------------------------------------------------------------------
+
+def client_thread():
+    send = threading.Thread(target=handle_sent_msg, args=(client,))
+    rece = threading.Thread(target=handle_rece_msg, args=(client,))
+    send.start()
+    rece.start()
+    send.join()
+    rece.join()
+
+
+# -----------------------------------------------------------------------
+
+if __name__ == "__main__":
+    try:
         get_Host_name_IP()
         print("[$] Chat started")
         client_thread()
-        
-        
-    except Exception or KeyboardInterrupt as e:
-        print("[!] Error while trying to connect to the server")
-        print(f"[!] Error handling message from server: {e}")
+    except (Exception, KeyboardInterrupt) as e:
+        print(f"[!] Error: {e}")
         close_connection()
